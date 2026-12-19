@@ -1,0 +1,518 @@
+#define WIN32_LEAN_AND_MEAN
+#define _WINSOCK_DEPRECATED_NO_WARNINGS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <wininet.h>
+#include <winhttp.h>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+#define BOOTSTRAPPER_TITLE "Keyternals Bootstrapper v0.1.0"
+
+#pragma clang diagnostic ignored "-Wdll-attribute-on-redeclaration"
+#pragma clang diagnostic ignored "-Winconsistent-dllimport"
+
+static HMODULE real_version;
+
+static FARPROC real_proc(const char* name)
+{
+	if (!real_version)
+	{
+		wchar_t path[MAX_PATH];
+		GetSystemDirectoryW(path, MAX_PATH);
+		wcscat_s(path, L"\\version.dll");
+		real_version = LoadLibraryW(path);
+	}
+	return real_version ? GetProcAddress(real_version, name) : nullptr;
+}
+
+#define PROXY(ret, name, params, args) \
+	extern "C" __declspec(dllexport) ret WINAPI name params \
+	{ \
+		using fn_t = ret (WINAPI*) params; \
+		static fn_t fn = reinterpret_cast<fn_t>(real_proc(#name)); \
+		return fn args; \
+	}
+
+PROXY(BOOL, GetFileVersionInfoA, (LPCSTR a, DWORD b, DWORD c, LPVOID d), (a, b, c, d))
+PROXY(BOOL, GetFileVersionInfoW, (LPCWSTR a, DWORD b, DWORD c, LPVOID d), (a, b, c, d))
+PROXY(BOOL, GetFileVersionInfoExA, (DWORD f, LPCSTR a, DWORD b, DWORD c, LPVOID d), (f, a, b, c, d))
+PROXY(BOOL, GetFileVersionInfoExW, (DWORD f, LPCWSTR a, DWORD b, DWORD c, LPVOID d), (f, a, b, c, d))
+PROXY(DWORD, GetFileVersionInfoSizeA, (LPCSTR a, LPDWORD b), (a, b))
+PROXY(DWORD, GetFileVersionInfoSizeW, (LPCWSTR a, LPDWORD b), (a, b))
+PROXY(DWORD, GetFileVersionInfoSizeExA, (DWORD f, LPCSTR a, LPDWORD b), (f, a, b))
+PROXY(DWORD, GetFileVersionInfoSizeExW, (DWORD f, LPCWSTR a, LPDWORD b), (f, a, b))
+PROXY(DWORD, VerFindFileA, (DWORD a, LPCSTR b, LPCSTR c, LPCSTR d, LPSTR e, PUINT f, LPSTR g, PUINT h), (a, b, c, d, e, f, g, h))
+PROXY(DWORD, VerFindFileW, (DWORD a, LPCWSTR b, LPCWSTR c, LPCWSTR d, LPWSTR e, PUINT f, LPWSTR g, PUINT h), (a, b, c, d, e, f, g, h))
+PROXY(DWORD, VerInstallFileA, (DWORD a, LPCSTR b, LPCSTR c, LPCSTR d, LPCSTR e, LPCSTR f, LPSTR g, PUINT h), (a, b, c, d, e, f, g, h))
+PROXY(DWORD, VerInstallFileW, (DWORD a, LPCWSTR b, LPCWSTR c, LPCWSTR d, LPCWSTR e, LPCWSTR f, LPWSTR g, PUINT h), (a, b, c, d, e, f, g, h))
+PROXY(DWORD, VerLanguageNameA, (DWORD a, LPSTR b, DWORD c), (a, b, c))
+PROXY(DWORD, VerLanguageNameW, (DWORD a, LPWSTR b, DWORD c), (a, b, c))
+PROXY(BOOL, VerQueryValueA, (LPCVOID a, LPCSTR b, LPVOID* c, PUINT d), (a, b, c, d))
+PROXY(BOOL, VerQueryValueW, (LPCVOID a, LPCWSTR b, LPVOID* c, PUINT d), (a, b, c, d))
+
+static std::string cfg_host = "127.0.0.1";
+static INTERNET_PORT cfg_port = 8780;
+static bool cfg_redirect_all_wininet = true;
+static bool cfg_console = true;
+static std::string cfg_default_args = "-cluster:public -language:en";
+static std::vector<std::string> cfg_redirect_hosts;
+static bool cfg_skip_network_test = true;
+static bool cfg_developer_mode = true;
+static bool cfg_enable_bots = true;
+static FILE* log_file;
+static CRITICAL_SECTION log_lock;
+
+static void log(const char* fmt, ...)
+{
+	char buf[2048];
+	va_list va;
+	va_start(va, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, va);
+	va_end(va);
+	EnterCriticalSection(&log_lock);
+	if (cfg_console)
+	{
+		fputs(buf, stdout);
+		fputc('\n', stdout);
+		fflush(stdout);
+	}
+	if (log_file)
+	{
+		fputs(buf, log_file);
+		fputc('\n', log_file);
+		fflush(log_file);
+	}
+	LeaveCriticalSection(&log_lock);
+}
+
+static std::string narrow(const wchar_t* w)
+{
+	if (!w) return {};
+	int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+	std::string s(n > 0 ? n - 1 : 0, '\0');
+	if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+	return s;
+}
+
+static std::wstring widen(const std::string& s)
+{
+	int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+	std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+	if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+	return w;
+}
+
+static bool should_redirect(const std::string& host)
+{
+	std::string h = host;
+	for (auto& c : h) c = (char)tolower((unsigned char)c);
+	for (const auto& pat : cfg_redirect_hosts)
+	{
+		if (!pat.empty() && h.find(pat) != std::string::npos)
+			return true;
+	}
+	return false;
+}
+
+static std::string game_dir()
+{
+	char path[MAX_PATH];
+	GetModuleFileNameA(nullptr, path, MAX_PATH);
+	if (char* slash = strrchr(path, '\\')) slash[1] = '\0';
+	return path;
+}
+
+static void load_config()
+{
+	const std::string ini = game_dir() + "Keyternals.ini";
+	if (GetFileAttributesA(ini.c_str()) == INVALID_FILE_ATTRIBUTES)
+	{
+		WritePrivateProfileStringA("Server", "Host", "127.0.0.1", ini.c_str());
+		WritePrivateProfileStringA("Server", "Port", "8780", ini.c_str());
+		WritePrivateProfileStringA("Server", "RedirectAllWinINet", "1", ini.c_str());
+		WritePrivateProfileStringA("Server", "RedirectHosts", "amazingeternals.com,digitalextremes.com,amazonaws.com,localhost", ini.c_str());
+		WritePrivateProfileStringA("Game", "Cluster", "public", ini.c_str());
+		WritePrivateProfileStringA("Game", "Language", "en", ini.c_str());
+		WritePrivateProfileStringA("Game", "Graphics", "auto", ini.c_str());
+		WritePrivateProfileStringA("Game", "ExtraArgs", "", ini.c_str());
+		WritePrivateProfileStringA("Game", "SkipNetworkTest", "1", ini.c_str());
+		WritePrivateProfileStringA("Game", "DeveloperMode", "1", ini.c_str());
+		WritePrivateProfileStringA("Game", "EnableBots", "1", ini.c_str());
+		WritePrivateProfileStringA("Debug", "Console", "1", ini.c_str());
+	}
+	char buf[1024];
+	cfg_default_args.clear();
+	GetPrivateProfileStringA("Game", "Cluster", "public", buf, sizeof(buf), ini.c_str());
+	if (*buf) cfg_default_args += std::string(" -cluster:") + buf;
+	cfg_skip_network_test = GetPrivateProfileIntA("Game", "SkipNetworkTest", 1, ini.c_str()) != 0;
+	cfg_developer_mode = GetPrivateProfileIntA("Game", "DeveloperMode", 1, ini.c_str()) != 0;
+	cfg_enable_bots = GetPrivateProfileIntA("Game", "EnableBots", 1, ini.c_str()) != 0;
+	GetPrivateProfileStringA("Game", "Language", "en", buf, sizeof(buf), ini.c_str());
+	if (*buf) cfg_default_args += std::string(" -language:") + buf;
+	GetPrivateProfileStringA("Game", "Graphics", "auto", buf, sizeof(buf), ini.c_str());
+	const std::string gfx = buf;
+	if (_stricmp(gfx.c_str(), "dx9") == 0) cfg_default_args += " -dx10:0 -dx11:0";
+	else if (_stricmp(gfx.c_str(), "dx10") == 0) cfg_default_args += " -dx10:1 -dx11:0";
+	else if (_stricmp(gfx.c_str(), "dx11") == 0) cfg_default_args += " -dx10:0 -dx11:1";
+	GetPrivateProfileStringA("Game", "ExtraArgs", "", buf, sizeof(buf), ini.c_str());
+	if (*buf) cfg_default_args += std::string(" ") + buf;
+	GetPrivateProfileStringA("Game", "DefaultArgs", "", buf, sizeof(buf), ini.c_str());
+	if (*buf) cfg_default_args += std::string(" ") + buf;
+	GetPrivateProfileStringA("Server", "Host", "127.0.0.1", buf, sizeof(buf), ini.c_str());
+	cfg_host = buf;
+	cfg_port = (INTERNET_PORT)GetPrivateProfileIntA("Server", "Port", 8780, ini.c_str());
+	cfg_redirect_all_wininet = GetPrivateProfileIntA("Server", "RedirectAllWinINet", 1, ini.c_str()) != 0;
+	cfg_console = GetPrivateProfileIntA("Debug", "Console", 1, ini.c_str()) != 0;
+	GetPrivateProfileStringA("Server", "RedirectHosts", "amazingeternals.com,digitalextremes.com,amazonaws.com,localhost", buf, sizeof(buf), ini.c_str());
+	std::string list = buf, cur;
+	for (char c : list + ",")
+	{
+		if (c == ',')
+		{
+			if (!cur.empty()) cfg_redirect_hosts.push_back(cur);
+			cur.clear();
+		}
+		else if (c != ' ')
+		{
+			cur += (char)tolower((unsigned char)c);
+		}
+	}
+}
+
+static decltype(&InternetConnectA) og_InternetConnectA;
+static decltype(&InternetConnectW) og_InternetConnectW;
+static decltype(&HttpOpenRequestA) og_HttpOpenRequestA;
+static decltype(&HttpOpenRequestW) og_HttpOpenRequestW;
+
+// server is plain HTTP, HTTPS is turned off on redirected requests
+static constexpr DWORD insecure_flags_mask = ~(DWORD)(INTERNET_FLAG_SECURE);
+
+static HINTERNET WINAPI hk_InternetConnectA(HINTERNET inet, LPCSTR host, INTERNET_PORT port, LPCSTR user, LPCSTR pass, DWORD service, DWORD flags, DWORD_PTR ctx)
+{
+	if (host && (cfg_redirect_all_wininet || should_redirect(host)))
+	{
+		log("[wininet] connect %s:%u -> %s:%u", host, port, cfg_host.c_str(), cfg_port);
+		return og_InternetConnectA(inet, cfg_host.c_str(), cfg_port, user, pass, service, flags & insecure_flags_mask, ctx);
+	}
+	log("[wininet] connect %s:%u (passthrough)", host ? host : "(null)", port);
+	return og_InternetConnectA(inet, host, port, user, pass, service, flags, ctx);
+}
+
+static HINTERNET WINAPI hk_InternetConnectW(HINTERNET inet, LPCWSTR host, INTERNET_PORT port, LPCWSTR user, LPCWSTR pass, DWORD service, DWORD flags, DWORD_PTR ctx)
+{
+	const std::string h = narrow(host);
+	if (host && (cfg_redirect_all_wininet || should_redirect(h)))
+	{
+		log("[wininet] connect %s:%u -> %s:%u", h.c_str(), port, cfg_host.c_str(), cfg_port);
+		static const std::wstring whost = widen(cfg_host);
+		return og_InternetConnectW(inet, whost.c_str(), cfg_port, user, pass, service, flags & insecure_flags_mask, ctx);
+	}
+	log("[wininet] connect %s:%u (passthrough)", h.c_str(), port);
+	return og_InternetConnectW(inet, host, port, user, pass, service, flags, ctx);
+}
+
+static HINTERNET WINAPI hk_HttpOpenRequestA(HINTERNET conn, LPCSTR verb, LPCSTR object, LPCSTR version, LPCSTR referrer, LPCSTR* accept, DWORD flags, DWORD_PTR ctx)
+{
+	log("[wininet] %s %s", verb ? verb : "GET", object ? object : "/");
+	flags &= insecure_flags_mask;
+	return og_HttpOpenRequestA(conn, verb, object, version, referrer, accept, flags, ctx);
+}
+
+static HINTERNET WINAPI hk_HttpOpenRequestW(HINTERNET conn, LPCWSTR verb, LPCWSTR object, LPCWSTR version, LPCWSTR referrer, LPCWSTR* accept, DWORD flags, DWORD_PTR ctx)
+{
+	log("[wininet] %s %s", verb ? narrow(verb).c_str() : "GET", object ? narrow(object).c_str() : "/");
+	flags &= insecure_flags_mask;
+	return og_HttpOpenRequestW(conn, verb, object, version, referrer, accept, flags, ctx);
+}
+
+static decltype(&WinHttpConnect) og_WinHttpConnect;
+static decltype(&WinHttpOpenRequest) og_WinHttpOpenRequest;
+// HTTPS is only turned off on connections that were redirected
+static HINTERNET redirected_winhttp_conns[64];
+
+static HINTERNET WINAPI hk_WinHttpConnect(HINTERNET session, LPCWSTR host, INTERNET_PORT port, DWORD reserved)
+{
+	const std::string h = narrow(host);
+	if (should_redirect(h))
+	{
+		log("[winhttp] connect %s:%u -> %s:%u", h.c_str(), port, cfg_host.c_str(), cfg_port);
+		static const std::wstring whost = widen(cfg_host);
+		HINTERNET conn = og_WinHttpConnect(session, whost.c_str(), cfg_port, reserved);
+		for (auto& slot : redirected_winhttp_conns)
+		{
+			if (!slot) { slot = conn; break; }
+		}
+		return conn;
+	}
+	log("[winhttp] connect %s:%u (passthrough)", h.c_str(), port);
+	return og_WinHttpConnect(session, host, port, reserved);
+}
+
+static HINTERNET WINAPI hk_WinHttpOpenRequest(HINTERNET conn, LPCWSTR verb, LPCWSTR object, LPCWSTR version, LPCWSTR referrer, LPCWSTR* accept, DWORD flags)
+{
+	for (auto slot : redirected_winhttp_conns)
+	{
+		if (slot && slot == conn)
+		{
+			flags &= ~(DWORD)WINHTTP_FLAG_SECURE;
+			break;
+		}
+	}
+	log("[winhttp] %s %s", verb ? narrow(verb).c_str() : "GET", object ? narrow(object).c_str() : "/");
+	return og_WinHttpOpenRequest(conn, verb, object, version, referrer, accept, flags);
+}
+
+static decltype(&getaddrinfo) og_getaddrinfo;
+
+static INT WSAAPI hk_getaddrinfo(PCSTR node, PCSTR service, const ADDRINFOA* hints, PADDRINFOA* res)
+{
+	if (node && should_redirect(node))
+	{
+		log("[dns] %s -> %s", node, cfg_host.c_str());
+		return og_getaddrinfo(cfg_host.c_str(), service, hints, res);
+	}
+	return og_getaddrinfo(node, service, hints, res);
+}
+
+template <typename T>
+static bool patch_iat(HMODULE mod, const char* dll, const char* func, T hook, T* original)
+{
+	auto base = reinterpret_cast<uint8_t*>(mod);
+	auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+	auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+	auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	if (!dir.VirtualAddress) return false;
+	for (auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp)
+	{
+		if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0) continue;
+		auto names = reinterpret_cast<IMAGE_THUNK_DATA*>(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+		auto addrs = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+		for (; names->u1.AddressOfData; ++names, ++addrs)
+		{
+			if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+			auto ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+			if (strcmp(reinterpret_cast<const char*>(ibn->Name), func) != 0) continue;
+			DWORD old;
+			VirtualProtect(&addrs->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
+			*original = reinterpret_cast<T>(addrs->u1.Function);
+			addrs->u1.Function = reinterpret_cast<ULONG_PTR>(hook);
+			VirtualProtect(&addrs->u1.Function, sizeof(void*), old, &old);
+			return true;
+		}
+	}
+	return false;
+}
+
+static void apply_default_args()
+{
+	HMODULE ucrt = GetModuleHandleW(L"ucrtbase.dll");
+	auto p_acmdln = ucrt ? reinterpret_cast<char** (__cdecl*)()>(GetProcAddress(ucrt, "__p__acmdln")) : nullptr;
+	auto p_wcmdln = ucrt ? reinterpret_cast<wchar_t** (__cdecl*)()>(GetProcAddress(ucrt, "__p__wcmdln")) : nullptr;
+	if (!p_acmdln || !*p_acmdln())
+	{
+		log("Could not find the UCRT command line; default arguments not applied");
+		return;
+	}
+	std::string cmd = *p_acmdln();
+	std::string added;
+	size_t i = 0;
+	while (i < cfg_default_args.size())
+	{
+		size_t end = cfg_default_args.find(' ', i);
+		if (end == std::string::npos) end = cfg_default_args.size();
+		const std::string arg = cfg_default_args.substr(i, end - i);
+		i = end + 1;
+		if (arg.empty()) continue;
+		const std::string sw = arg.substr(0, arg.find(':'));
+		if (cmd.find(sw) == std::string::npos)
+		{
+			cmd += " " + arg;
+			added += " " + arg;
+		}
+	}
+	if (added.empty()) return;
+	*p_acmdln() = _strdup(cmd.c_str());
+	if (p_wcmdln) *p_wcmdln() = _wcsdup(widen(cmd).c_str());
+	log("Added default arguments:%s", added.c_str());
+}
+
+// offsets for 2017.08.30.12.59 (buildId 1323695)
+static constexpr uintptr_t select_web_server_rva = 0x572D80;
+static constexpr uint8_t select_web_server_bytes[] = {
+	0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x50, 0x48,
+};
+static char web_server_url[32];
+
+static char* hk_select_web_server(void*, char* out)
+{
+	const size_t len = strlen(web_server_url);
+	memcpy(out, web_server_url, len + 1);
+	// 31 minus the length in its last byte
+	out[31] = static_cast<char>(31 - len);
+	return out;
+}
+
+static bool write_abs_jump(void* at, void* to)
+{
+	uint8_t jmp[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+	memcpy(jmp + 6, &to, sizeof(to));
+	DWORD old;
+	if (!VirtualProtect(at, sizeof(jmp), PAGE_EXECUTE_READWRITE, &old)) return false;
+	memcpy(at, jmp, sizeof(jmp));
+	VirtualProtect(at, sizeof(jmp), old, &old);
+	FlushInstructionCache(GetCurrentProcess(), at, sizeof(jmp));
+	return true;
+}
+
+static void redirect_web_server(HMODULE exe)
+{
+	int n = snprintf(web_server_url, sizeof(web_server_url), "http://%s:%u/api/", cfg_host.c_str(), cfg_port);
+	if (n <= 0 || n > 31)
+		n = snprintf(web_server_url, sizeof(web_server_url), "http://%s:%u/", cfg_host.c_str(), cfg_port);
+	if (n <= 0 || n > 31)
+	{
+		log("  web server URL     NOT PATCHED (http://%s:%u/ is longer than 31 characters)", cfg_host.c_str(), cfg_port);
+		return;
+	}
+	auto target = reinterpret_cast<uint8_t*>(exe) + select_web_server_rva;
+	if (memcmp(target, select_web_server_bytes, sizeof(select_web_server_bytes)) != 0)
+	{
+		log("  web server URL     NOT PATCHED (unexpected game build)");
+		return;
+	}
+	log("  web server URL     %s", write_abs_jump(target, reinterpret_cast<void*>(&hk_select_web_server)) ? web_server_url : "NOT PATCHED");
+}
+
+// gFlashMgr:GetConfigBool ignores EE.cfg for these keys, so its Lua binding slot is swapped for a hook that answers them
+static constexpr uintptr_t get_config_bool_slot_rva = 0x1C63988;
+static constexpr uintptr_t get_config_bool_rva = 0x815E90;
+static constexpr uintptr_t lua_tolstring_rva = 0x244E60;
+static constexpr uintptr_t lua_pushboolean_rva = 0x2437E0;
+// set to 1 in this build and never written. While set, AI capacity is 0 and SetupTeamAI adds no bots
+static constexpr uintptr_t ai_disabled_rva = 0x1C9FDE8;
+
+using lua_cfunction = int (*)(void*);
+using lua_tolstring_fn = const char* (*)(void*, int, size_t*);
+using lua_pushboolean_fn = void (*)(void*, int);
+static lua_cfunction og_get_config_bool;
+static lua_tolstring_fn game_lua_tolstring;
+static lua_pushboolean_fn game_lua_pushboolean;
+
+static int hk_get_config_bool(void* L)
+{
+	// arg 1 is gFlashMgr object, arg 2 is the key
+	const char* key = game_lua_tolstring(L, 2, nullptr);
+	if (key)
+	{
+		if ((cfg_skip_network_test && strcmp(key, "Keystone.SkipAnalyzeNetwork") == 0) ||
+			(cfg_developer_mode && strcmp(key, "Engine.DeveloperMode") == 0))
+		{
+			game_lua_pushboolean(L, 1);
+			return 1;
+		}
+	}
+	return og_get_config_bool(L);
+}
+
+static bool write_protected(void* at, const void* data, size_t len)
+{
+	DWORD old;
+	if (!VirtualProtect(at, len, PAGE_READWRITE, &old)) return false;
+	memcpy(at, data, len);
+	VirtualProtect(at, len, old, &old);
+	return true;
+}
+
+static void patch_config_overrides(HMODULE exe)
+{
+	auto base = reinterpret_cast<uint8_t*>(exe);
+	if (!cfg_skip_network_test && !cfg_developer_mode)
+	{
+		log("  config overrides   off");
+		return;
+	}
+	auto slot = reinterpret_cast<lua_cfunction*>(base + get_config_bool_slot_rva);
+	if (*slot != reinterpret_cast<lua_cfunction>(base + get_config_bool_rva))
+	{
+		log("  config overrides   NOT PATCHED (unexpected game build)");
+		return;
+	}
+	og_get_config_bool = *slot;
+	game_lua_tolstring = reinterpret_cast<lua_tolstring_fn>(base + lua_tolstring_rva);
+	game_lua_pushboolean = reinterpret_cast<lua_pushboolean_fn>(base + lua_pushboolean_rva);
+	const lua_cfunction hook = &hk_get_config_bool;
+	if (!write_protected(slot, &hook, sizeof(hook)))
+	{
+		log("  config overrides   NOT PATCHED (cannot write)");
+		return;
+	}
+	log("  network test       %s", cfg_skip_network_test ? "skipped" : "enabled");
+	log("  developer mode     %s", cfg_developer_mode ? "on" : "off");
+}
+
+static void enable_bots(HMODULE exe)
+{
+	if (!cfg_enable_bots)
+	{
+		log("  bots               off");
+		return;
+	}
+	auto flag = reinterpret_cast<uint8_t*>(exe) + ai_disabled_rva;
+	if (*flag != 1)
+	{
+		log("  bots               NOT PATCHED (unexpected game build)");
+		return;
+	}
+	const uint8_t zero = 0;
+	log("  bots               %s", write_protected(flag, &zero, 1) ? "enabled" : "NOT PATCHED (cannot write)");
+}
+
+#define HOOK(dll, name) \
+	log("  %-20s %s", #name, patch_iat(exe, dll, #name, &hk_##name, &og_##name) ? "hooked" : "NOT FOUND")
+
+static void install()
+{
+	InitializeCriticalSection(&log_lock);
+	load_config();
+	if (cfg_console)
+	{
+		AllocConsole();
+		SetConsoleTitleA(BOOTSTRAPPER_TITLE);
+		FILE* f;
+		freopen_s(&f, "CONOUT$", "w", stdout);
+	}
+	fopen_s(&log_file, (game_dir() + "Keyternals.log").c_str(), "w");
+
+	log(BOOTSTRAPPER_TITLE);
+	log("Server: http://%s:%u", cfg_host.c_str(), cfg_port);
+
+	apply_default_args();
+
+	HMODULE exe = GetModuleHandleW(nullptr);
+	HOOK("WININET.dll", InternetConnectA);
+	HOOK("WININET.dll", InternetConnectW);
+	HOOK("WININET.dll", HttpOpenRequestA);
+	HOOK("WININET.dll", HttpOpenRequestW);
+	HOOK("WINHTTP.dll", WinHttpConnect);
+	HOOK("WINHTTP.dll", WinHttpOpenRequest);
+	HOOK("WS2_32.dll", getaddrinfo);
+	redirect_web_server(exe);
+	patch_config_overrides(exe);
+	enable_bots(exe);
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
+{
+	if (reason == DLL_PROCESS_ATTACH)
+	{
+		DisableThreadLibraryCalls(inst);
+		install();
+	}
+	return TRUE;
+}

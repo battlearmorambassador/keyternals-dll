@@ -1,0 +1,7 @@
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+*.log
+*.ini
