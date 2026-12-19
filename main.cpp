@@ -473,6 +473,30 @@ static void enable_bots(HMODULE exe)
 	log("  bots               %s", write_protected(flag, &zero, 1) ? "enabled" : "NOT PATCHED (cannot write)");
 }
 
+static constexpr uintptr_t stats_upload_branch_rva = 0x57B829;
+static constexpr uint8_t stats_upload_branch_bytes[] = { 0x75, 0x11 };
+
+static void block_stats_upload(HMODULE exe)
+{
+	auto at = reinterpret_cast<uint8_t*>(exe) + stats_upload_branch_rva;
+	if (memcmp(at, stats_upload_branch_bytes, sizeof(stats_upload_branch_bytes)) != 0)
+	{
+		log("  stats upload       NOT BLOCKED (unexpected game build)");
+		return;
+	}
+	const uint8_t nops[] = { 0x90, 0x90 };
+	DWORD old;
+	if (!VirtualProtect(at, sizeof(nops), PAGE_EXECUTE_READWRITE, &old))
+	{
+		log("  stats upload       NOT BLOCKED (cannot write)");
+		return;
+	}
+	memcpy(at, nops, sizeof(nops));
+	VirtualProtect(at, sizeof(nops), old, &old);
+	FlushInstructionCache(GetCurrentProcess(), at, sizeof(nops));
+	log("  stats upload       blocked");
+}
+
 #define HOOK(dll, name) \
 	log("  %-20s %s", #name, patch_iat(exe, dll, #name, &hk_##name, &og_##name) ? "hooked" : "NOT FOUND")
 
@@ -505,6 +529,7 @@ static void install()
 	redirect_web_server(exe);
 	patch_config_overrides(exe);
 	enable_bots(exe);
+	block_stats_upload(exe);
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
