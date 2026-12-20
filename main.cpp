@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <share.h>
 #include <string>
 #include <vector>
 
@@ -403,6 +404,79 @@ using lua_pushboolean_fn = void (*)(void*, int);
 static lua_cfunction og_get_config_bool;
 static lua_tolstring_fn game_lua_tolstring;
 static lua_pushboolean_fn game_lua_pushboolean;
+static constexpr uintptr_t luaL_loadbuffer_rva = 0x23DC10;
+static constexpr uintptr_t luaD_pcall_rva = 0x23AAD0;
+static constexpr uintptr_t f_call_rva = 0x235980;
+static constexpr uintptr_t get_replay_files_slot_rva = 0x1CA3F78;
+static constexpr uintptr_t get_replay_files_rva = 0xDAC1C0;
+
+using luaL_loadbuffer_fn = int (*)(void*, const char*, size_t, const char*);
+using luaD_pcall_fn = int (*)(void*, void*, void*, ptrdiff_t, ptrdiff_t);
+static luaL_loadbuffer_fn game_luaL_loadbuffer;
+static luaD_pcall_fn game_luaD_pcall;
+static void* game_f_call;
+
+static const char os_library[] = R"lua(
+local env = ... or _G
+if rawget(env, "os") ~= nil then return false end
+local function num(v, default) return tonumber(v) or default end
+local os = {}
+function os.time(t)
+	if type(t) ~= "table" then return 0 end
+	return { year = num(t.year, 1970), month = num(t.month, 1), day = num(t.day, 1), hour = num(t.hour, 12), min = num(t.min, 0), sec = num(t.sec, 0) }
+end
+function os.date(format, t)
+	if type(t) ~= "table" then t = os.time({}) end
+	local fields = {
+		Y = string.format("%04d", t.year), m = string.format("%02d", t.month), d = string.format("%02d", t.day),
+		H = string.format("%02d", t.hour), M = string.format("%02d", t.min), S = string.format("%02d", t.sec), ["%"] = "%"
+	}
+	return (string.gsub(string.gsub(format or "%Y-%m-%d %H:%M:%S", "^!", ""), "%%(.)", function(c) return fields[c] end))
+end
+function os.clock() return 0 end
+rawset(env, "os", os)
+return true
+)lua";
+
+static void* caller_environment(void* L)
+{
+	char* ci = *reinterpret_cast<char**>(static_cast<char*>(L) + 40) - 40;
+	char* func = *reinterpret_cast<char**>(ci + 8);
+	if (!func || *reinterpret_cast<int*>(func + 8) != 6) return nullptr;
+	char* closure = *reinterpret_cast<char**>(func);
+	if (closure[10] != 0) return nullptr;
+	return *reinterpret_cast<void**>(closure + 24);
+}
+
+// lua_pcall is inlined in this build, so the chunk is run through luaD_pcall the same way luaB_pcall does it - reminds me a lot of something i've seen with their other spaghetti coded game
+static void install_os_library(void* L)
+{
+	auto field = [L](size_t offset) -> char*& { return *reinterpret_cast<char**>(static_cast<char*>(L) + offset); };
+	void* env = caller_environment(L);
+	const ptrdiff_t saved_top = field(16) - field(64);
+	if (game_luaL_loadbuffer(L, os_library, sizeof(os_library) - 1, "=keyternals_os") == 0)
+	{
+		char* arg = field(16);
+		*reinterpret_cast<void**>(arg) = env;
+		*reinterpret_cast<int*>(arg + 8) = env ? 5 : 0;
+		field(16) += 16;
+		struct { char* func; int nresults; } call = { field(16) - 32, 1 };
+		if (game_luaD_pcall(L, game_f_call, &call, call.func - field(64), 0) != 0)
+			log("[lua] os library failed to load");
+		else if (*reinterpret_cast<int*>(field(16) - 16 + 8) == 1 && *reinterpret_cast<int*>(field(16) - 16) != 0)
+			log("[lua] os library added to %s", env ? "the calling script's environment" : "the globals");
+	}
+	field(16) = field(64) + saved_top;
+}
+
+static lua_cfunction og_get_replay_files;
+
+// Replays.lua calls this right before it uses os
+static int hk_get_replay_files(void* L)
+{
+	install_os_library(L);
+	return og_get_replay_files(L);
+}
 
 static int hk_get_config_bool(void* L)
 {
@@ -456,6 +530,23 @@ static void patch_config_overrides(HMODULE exe)
 	log("  developer mode     %s", cfg_developer_mode ? "on" : "off");
 }
 
+static void add_lua_os_library(HMODULE exe)
+{
+	auto base = reinterpret_cast<uint8_t*>(exe);
+	auto slot = reinterpret_cast<lua_cfunction*>(base + get_replay_files_slot_rva);
+	if (*slot != reinterpret_cast<lua_cfunction>(base + get_replay_files_rva))
+	{
+		log("  lua os library     NOT ADDED (unexpected game build)");
+		return;
+	}
+	og_get_replay_files = *slot;
+	game_luaL_loadbuffer = reinterpret_cast<luaL_loadbuffer_fn>(base + luaL_loadbuffer_rva);
+	game_luaD_pcall = reinterpret_cast<luaD_pcall_fn>(base + luaD_pcall_rva);
+	game_f_call = base + f_call_rva;
+	const lua_cfunction hook = &hk_get_replay_files;
+	log("  lua os library     %s", write_protected(slot, &hook, sizeof(hook)) ? "on" : "NOT ADDED (cannot write)");
+}
+
 static void enable_bots(HMODULE exe)
 {
 	if (!cfg_enable_bots)
@@ -500,6 +591,100 @@ static void block_stats_upload(HMODULE exe)
 #define HOOK(dll, name) \
 	log("  %-20s %s", #name, patch_iat(exe, dll, #name, &hk_##name, &og_##name) ? "hooked" : "NOT FOUND")
 
+static bool is_game_image(HMODULE exe)
+{
+	auto base = reinterpret_cast<uint8_t*>(exe);
+	auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+	return nt->OptionalHeader.SizeOfImage > get_replay_files_slot_rva + sizeof(void*);
+}
+
+static const char* exception_name(DWORD code)
+{
+	switch (code)
+	{
+	case EXCEPTION_ACCESS_VIOLATION: return "access violation";
+	case EXCEPTION_IN_PAGE_ERROR: return "in-page error";
+	case EXCEPTION_ILLEGAL_INSTRUCTION: return "illegal instruction";
+	case EXCEPTION_PRIV_INSTRUCTION: return "privileged instruction";
+	case EXCEPTION_INT_DIVIDE_BY_ZERO: return "integer divide by zero";
+	case EXCEPTION_STACK_OVERFLOW: return "stack overflow";
+	case STATUS_HEAP_CORRUPTION: return "heap corruption";
+	default: return nullptr;
+	}
+}
+
+static std::string describe_address(DWORD64 address)
+{
+	HMODULE mod = nullptr;
+	char path[MAX_PATH];
+	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCSTR>(address), &mod) && GetModuleFileNameA(mod, path, MAX_PATH))
+	{
+		const char* name = strrchr(path, '\\');
+		char buf[MAX_PATH + 32];
+		snprintf(buf, sizeof(buf), "%s+0x%llX", name ? name + 1 : path, address - reinterpret_cast<DWORD64>(mod));
+		return buf;
+	}
+	char buf[32];
+	snprintf(buf, sizeof(buf), "0x%016llX", address);
+	return buf;
+}
+
+static bool read_stack_slot(DWORD64 address, DWORD64* out)
+{
+	__try
+	{
+		*out = *reinterpret_cast<DWORD64*>(address);
+		return true;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		return false;
+	}
+}
+
+static LONG crash_traces;
+static LONG WINAPI trace_crash(EXCEPTION_POINTERS* ep)
+{
+	static thread_local bool tracing;
+	const DWORD code = ep->ExceptionRecord->ExceptionCode;
+	const char* name = exception_name(code);
+	if (!name || tracing || InterlockedIncrement(&crash_traces) > 3) return EXCEPTION_CONTINUE_SEARCH;
+	tracing = true;
+	CONTEXT ctx = *ep->ContextRecord;
+	log("[crash] %s (0x%08lX) at %s", name, code, describe_address(ctx.Rip).c_str());
+	if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
+	{
+		const ULONG_PTR kind = ep->ExceptionRecord->ExceptionInformation[0];
+		log("[crash] %s 0x%016llX", kind == 1 ? "writing" : kind == 8 ? "executing" : "reading",
+			static_cast<unsigned long long>(ep->ExceptionRecord->ExceptionInformation[1]));
+	}
+	log("[crash] rax=%016llX rbx=%016llX rcx=%016llX rdx=%016llX", ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx);
+	log("[crash] rsi=%016llX rdi=%016llX rbp=%016llX rsp=%016llX", ctx.Rsi, ctx.Rdi, ctx.Rbp, ctx.Rsp);
+	log("[crash] r8 =%016llX r9 =%016llX r10=%016llX r11=%016llX", ctx.R8, ctx.R9, ctx.R10, ctx.R11);
+	log("[crash] r12=%016llX r13=%016llX r14=%016llX r15=%016llX", ctx.R12, ctx.R13, ctx.R14, ctx.R15);
+	log("[crash] stack:");
+	for (int frame = 0; frame < 48 && ctx.Rip; ++frame)
+	{
+		log("[crash]   #%-2d %s", frame, describe_address(ctx.Rip).c_str());
+		DWORD64 image_base = 0;
+		PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+		if (entry)
+		{
+			void* handler_data = nullptr;
+			DWORD64 establisher = 0;
+			RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, entry, &ctx, &handler_data, &establisher, nullptr);
+		}
+		else
+		{
+			if (!read_stack_slot(ctx.Rsp, &ctx.Rip)) break;
+			ctx.Rsp += 8;
+		}
+	}
+	tracing = false;
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void install()
 {
 	InitializeCriticalSection(&log_lock);
@@ -511,9 +696,10 @@ static void install()
 		FILE* f;
 		freopen_s(&f, "CONOUT$", "w", stdout);
 	}
-	fopen_s(&log_file, (game_dir() + "Keyternals.log").c_str(), "w");
+	log_file = _fsopen((game_dir() + "Keyternals.log").c_str(), "w", _SH_DENYWR);
 
 	log(BOOTSTRAPPER_TITLE);
+	AddVectoredExceptionHandler(1, &trace_crash);
 	log("Server: http://%s:%u", cfg_host.c_str(), cfg_port);
 
 	apply_default_args();
@@ -526,8 +712,14 @@ static void install()
 	HOOK("WINHTTP.dll", WinHttpConnect);
 	HOOK("WINHTTP.dll", WinHttpOpenRequest);
 	HOOK("WS2_32.dll", getaddrinfo);
+	if (!is_game_image(exe))
+	{
+		log("  game patches       skipped (this exe is not The Amazing Eternals 2017.08.30.12.59)");
+		return;
+	}
 	redirect_web_server(exe);
 	patch_config_overrides(exe);
+	add_lua_os_library(exe);
 	enable_bots(exe);
 	block_stats_upload(exe);
 }
