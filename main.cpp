@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#define BOOTSTRAPPER_TITLE "Keyternals Bootstrapper v0.1.0"
+#define BOOTSTRAPPER_TITLE "Keyternals Bootstrapper v0.1.2"
 
 #pragma clang diagnostic ignored "-Wdll-attribute-on-redeclaration"
 #pragma clang diagnostic ignored "-Winconsistent-dllimport"
@@ -588,6 +588,30 @@ static void block_stats_upload(HMODULE exe)
 	log("  stats upload       blocked");
 }
 
+static constexpr uintptr_t profile_cache_branch_rva = 0xFE2D68;
+static constexpr uint8_t profile_cache_branch_bytes[] = { 0x0F, 0x85, 0xB5, 0x00, 0x00, 0x00 };
+
+static void refresh_profile_cache(HMODULE exe)
+{
+	auto at = reinterpret_cast<uint8_t*>(exe) + profile_cache_branch_rva;
+	if (memcmp(at, profile_cache_branch_bytes, sizeof(profile_cache_branch_bytes)) != 0)
+	{
+		log("  profile refresh    NOT PATCHED (unexpected game build)");
+		return;
+	}
+	const uint8_t jmp[] = { 0xE9, 0xB6, 0x00, 0x00, 0x00, 0x90 };
+	DWORD old;
+	if (!VirtualProtect(at, sizeof(jmp), PAGE_EXECUTE_READWRITE, &old))
+	{
+		log("  profile refresh    NOT PATCHED (cannot write)");
+		return;
+	}
+	memcpy(at, jmp, sizeof(jmp));
+	VirtualProtect(at, sizeof(jmp), old, &old);
+	FlushInstructionCache(GetCurrentProcess(), at, sizeof(jmp));
+	log("  profile refresh    always");
+}
+
 #define HOOK(dll, name) \
 	log("  %-20s %s", #name, patch_iat(exe, dll, #name, &hk_##name, &og_##name) ? "hooked" : "NOT FOUND")
 
@@ -722,6 +746,7 @@ static void install()
 	add_lua_os_library(exe);
 	enable_bots(exe);
 	block_stats_upload(exe);
+	refresh_profile_cache(exe);
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
