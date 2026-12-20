@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#define BOOTSTRAPPER_TITLE "Keyternals Bootstrapper v0.1.2"
+#define BOOTSTRAPPER_TITLE "Keyternals Bootstrapper v0.1.3"
 
 #pragma clang diagnostic ignored "-Wdll-attribute-on-redeclaration"
 #pragma clang diagnostic ignored "-Winconsistent-dllimport"
@@ -281,8 +281,40 @@ static INT WSAAPI hk_getaddrinfo(PCSTR node, PCSTR service, const ADDRINFOA* hin
 	return og_getaddrinfo(node, service, hints, res);
 }
 
+// IRC resolves its host with the old API
+static decltype(&gethostbyname) og_gethostbyname;
+
+static hostent* WSAAPI hk_gethostbyname(const char* name)
+{
+	if (name && should_redirect(name))
+	{
+		log("[dns] %s -> %s", name, cfg_host.c_str());
+		return og_gethostbyname(cfg_host.c_str());
+	}
+	return og_gethostbyname(name);
+}
+
+// ordinal: for imports by number, as WS2_32 often is
+static decltype(&connect) og_connect;
+
+// shows where IRC goes, the game logs only that it failed
+static int WSAAPI hk_connect(SOCKET s, const sockaddr* name, int len)
+{
+	if (name && name->sa_family == AF_INET)
+	{
+		auto in = reinterpret_cast<const sockaddr_in*>(name);
+		const unsigned port = (in->sin_port & 0xFF) << 8 | in->sin_port >> 8;
+		if (port >= 6665 && port <= 6699)
+		{
+			auto ip = reinterpret_cast<const uint8_t*>(&in->sin_addr);
+			log("[irc] connect %u.%u.%u.%u:%u", ip[0], ip[1], ip[2], ip[3], port);
+		}
+	}
+	return og_connect(s, name, len);
+}
+
 template <typename T>
-static bool patch_iat(HMODULE mod, const char* dll, const char* func, T hook, T* original)
+static bool patch_iat(HMODULE mod, const char* dll, const char* func, T hook, T* original, WORD ordinal = 0)
 {
 	auto base = reinterpret_cast<uint8_t*>(mod);
 	auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
@@ -296,9 +328,11 @@ static bool patch_iat(HMODULE mod, const char* dll, const char* func, T hook, T*
 		auto addrs = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
 		for (; names->u1.AddressOfData; ++names, ++addrs)
 		{
-			if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
-			auto ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
-			if (strcmp(reinterpret_cast<const char*>(ibn->Name), func) != 0) continue;
+			if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+			{
+				if (!ordinal || IMAGE_ORDINAL(names->u1.Ordinal) != ordinal) continue;
+			}
+			else if (strcmp(reinterpret_cast<const char*>(reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData)->Name), func) != 0) continue;
 			DWORD old;
 			VirtualProtect(&addrs->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
 			*original = reinterpret_cast<T>(addrs->u1.Function);
@@ -378,16 +412,17 @@ static void redirect_web_server(HMODULE exe)
 		n = snprintf(web_server_url, sizeof(web_server_url), "http://%s:%u/", cfg_host.c_str(), cfg_port);
 	if (n <= 0 || n > 31)
 	{
-		log("  web server URL     NOT PATCHED (http://%s:%u/ is longer than 31 characters)", cfg_host.c_str(), cfg_port);
+		log("  game API           NOT PATCHED (http://%s:%u/ is longer than 31 characters)", cfg_host.c_str(), cfg_port);
 		return;
 	}
 	auto target = reinterpret_cast<uint8_t*>(exe) + select_web_server_rva;
 	if (memcmp(target, select_web_server_bytes, sizeof(select_web_server_bytes)) != 0)
 	{
-		log("  web server URL     NOT PATCHED (unexpected game build)");
+		log("  game API           NOT PATCHED (unexpected game build)");
 		return;
 	}
-	log("  web server URL     %s", write_abs_jump(target, reinterpret_cast<void*>(&hk_select_web_server)) ? web_server_url : "NOT PATCHED");
+	log("  game API           %s", write_abs_jump(target, reinterpret_cast<void*>(&hk_select_web_server)) ? web_server_url : "NOT PATCHED");
+	log("  WebUI              http://%s:%u/webui/", cfg_host.c_str(), cfg_port);
 }
 
 // gFlashMgr:GetConfigBool ignores EE.cfg for these keys, so its Lua binding slot is swapped for a hook that answers them
@@ -418,6 +453,27 @@ static void* game_f_call;
 
 static const char os_library[] = R"lua(
 local env = ... or _G
+if rawget(env, "SearchForReplays") ~= nil and rawget(env, "keyternals_patched") == nil then pcall(function()
+	rawset(env, "keyternals_patched", true)
+	local T, flash, utilities = env._T, env.gFlashMgr, env.require("EE.Interface.Utilities")
+	-- Replays closed its own movie, which left the main menu hidden
+	local function back()
+		if T.SetProgressionBoardVisibility then T.SetProgressionBoardVisibility(true) end
+		if T.SetAdvanceToNodeVisible then T.SetAdvanceToNodeVisible(true) end
+		T.GoToPreviousScreen()
+	end
+	rawset(env, "Close", back)
+	rawset(env, "onKeyDown_MENU_CANCEL", back)
+	-- playback crashes decoding the recorded initial state
+	rawset(env, "gFlashMgr", setmetatable({
+		CloseAllMovies = function() end,
+		ExecuteToolMenuCommand = function() utilities.ShowMessage("Replay playback is not supported yet.", nil, nil, true) end
+	}, { __index = function(_, k)
+		local v = flash[k]
+		if type(v) == "function" then return function(_, ...) return v(flash, ...) end end
+		return v
+	end }))
+end) end
 if rawget(env, "os") ~= nil then return false end
 local function num(v, default) return tonumber(v) or default end
 local os = {}
@@ -449,24 +505,33 @@ static void* caller_environment(void* L)
 }
 
 // lua_pcall is inlined in this build, so the chunk is run through luaD_pcall the same way luaB_pcall does it - reminds me a lot of something i've seen with their other spaghetti coded game
-static void install_os_library(void* L)
+// runs a chunk with one argument (a 16 byte stack value, or nil); 1 if it returned true, 0 if not, -1 on error
+static int run_lua_chunk(void* L, const char* src, size_t len, const char* name, const void* arg)
 {
 	auto field = [L](size_t offset) -> char*& { return *reinterpret_cast<char**>(static_cast<char*>(L) + offset); };
-	void* env = caller_environment(L);
 	const ptrdiff_t saved_top = field(16) - field(64);
-	if (game_luaL_loadbuffer(L, os_library, sizeof(os_library) - 1, "=keyternals_os") == 0)
+	int result = -1;
+	if (game_luaL_loadbuffer(L, src, len, name) == 0)
 	{
-		char* arg = field(16);
-		*reinterpret_cast<void**>(arg) = env;
-		*reinterpret_cast<int*>(arg + 8) = env ? 5 : 0;
+		char* slot = field(16);
+		if (arg) memcpy(slot, arg, 16);
+		else *reinterpret_cast<int*>(slot + 8) = 0;
 		field(16) += 16;
 		struct { char* func; int nresults; } call = { field(16) - 32, 1 };
-		if (game_luaD_pcall(L, game_f_call, &call, call.func - field(64), 0) != 0)
-			log("[lua] os library failed to load");
-		else if (*reinterpret_cast<int*>(field(16) - 16 + 8) == 1 && *reinterpret_cast<int*>(field(16) - 16) != 0)
-			log("[lua] os library added to %s", env ? "the calling script's environment" : "the globals");
+		if (game_luaD_pcall(L, game_f_call, &call, call.func - field(64), 0) == 0)
+			result = *reinterpret_cast<int*>(field(16) - 16 + 8) == 1 && *reinterpret_cast<int*>(field(16) - 16) != 0;
 	}
 	field(16) = field(64) + saved_top;
+	return result;
+}
+
+static void install_os_library(void* L)
+{
+	void* env = caller_environment(L);
+	struct { void* value; int tt; int pad; } arg = { env, env ? 5 : 0, 0 };
+	const int r = run_lua_chunk(L, os_library, sizeof(os_library) - 1, "=keyternals_os", &arg);
+	if (r < 0) log("[lua] os library failed to load");
+	else if (r) log("[lua] os library added to %s", env ? "the calling script's environment" : "the globals");
 }
 
 static lua_cfunction og_get_replay_files;
@@ -564,6 +629,22 @@ static void enable_bots(HMODULE exe)
 	log("  bots               %s", write_protected(flag, &zero, 1) ? "enabled" : "NOT PATCHED (cannot write)");
 }
 
+static constexpr uintptr_t irc_use_tls_default_rva = 0x1C50A98;
+
+// the game only offers RC4-MD5 over TLS, which nothing accepts anymore, so IRC goes plain on 6665-6669
+static void use_plain_irc(HMODULE exe)
+{
+	auto flag = reinterpret_cast<uint8_t*>(exe) + irc_use_tls_default_rva;
+	if (*flag != 1)
+	{
+		log("  plain IRC          NOT PATCHED (unexpected game build)");
+		return;
+	}
+	// the static initializer copies this default after DllMain
+	const uint8_t zero = 0;
+	log("  plain IRC          %s", write_protected(flag, &zero, 1) ? "on" : "NOT PATCHED (cannot write)");
+}
+
 static constexpr uintptr_t stats_upload_branch_rva = 0x57B829;
 static constexpr uint8_t stats_upload_branch_bytes[] = { 0x75, 0x11 };
 
@@ -610,6 +691,127 @@ static void refresh_profile_cache(HMODULE exe)
 	VirtualProtect(at, sizeof(jmp), old, &old);
 	FlushInstructionCache(GetCurrentProcess(), at, sizeof(jmp));
 	log("  profile refresh    always");
+}
+
+// the news title field is multiline, so a long title wrapped over the description, only useful if your username is xXx_Sup3rSl4yer_xXx or sth like that
+static const char news_title_fit[] = R"lua(
+local movie = ...
+local p = "NewsPanel.NewsStack.Front.Title"
+movie:SetVariable(p, "multiline", false)
+movie:SetVariable(p, "wordWrap", false)
+-- Scaleform extension, shrinks the font until the text fits the box
+movie:SetVariable(p, "textAutoSize", "shrink")
+return true
+)lua";
+
+// the chat eats the first Enter after it opens, a guard meant for the Enter that opens it in a match,
+// so opened with the mouse it took two presses to send
+static const char chat_enter_fix[] = R"lua(
+local env = ...
+if env == nil or rawget(env, "keyternals_chat_patched") ~= nil then return false end
+local original, movie = rawget(env, "onRawInputEvent"), rawget(env, "mMovie")
+if type(original) ~= "function" or movie == nil then return false end
+rawset(env, "keyternals_chat_patched", true)
+local field = "ChatWindow.MessageBox.InputField"
+rawset(env, "onRawInputEvent", function(a, value, down, ...)
+	original(a, value, down, ...)
+	-- text still there: the guard ate this press, the second call sends it
+	if down ~= "0" and type(value) == "string" and string.find(value, "_ENTER") ~= nil
+		and movie:GetActiveEntity() == "InputField" and movie:GetVariable(field, "text") ~= "" then
+		original(a, value, down, ...)
+	end
+end)
+return true
+)lua";
+
+static constexpr uintptr_t set_localized_slot_rva = 0x1C63E48;
+static constexpr uintptr_t set_localized_rva = 0x810DD0;
+static lua_cfunction og_set_localized;
+
+static int hk_set_localized(void* L)
+{
+	const int results = og_set_localized(L);
+	const char* path = game_lua_tolstring(L, 2, nullptr);
+	if (path && strcmp(path, "NewsPanel.NewsStack.Front.Title.text") == 0)
+	{
+		const void* movie = *reinterpret_cast<char**>(static_cast<char*>(L) + 24);
+		if (run_lua_chunk(L, news_title_fit, sizeof(news_title_fit) - 1, "=keyternals_news", movie) < 0)
+			log("[lua] news title fit failed");
+	}
+	else if (path && strcmp(path, "ChatWindow.MessageBox.MessageType.text") == 0)
+	{
+		void* env = caller_environment(L);
+		struct { void* value; int tt; int pad; } arg = { env, env ? 5 : 0, 0 };
+		const int r = run_lua_chunk(L, chat_enter_fix, sizeof(chat_enter_fix) - 1, "=keyternals_chat", &arg);
+		if (r < 0) log("[lua] chat Enter fix failed");
+		else if (r) log("[lua] chat Enter fix added");
+	}
+	return results;
+}
+
+static void fit_news_title(HMODULE exe)
+{
+	auto base = reinterpret_cast<uint8_t*>(exe);
+	auto slot = reinterpret_cast<lua_cfunction*>(base + set_localized_slot_rva);
+	if (*slot != reinterpret_cast<lua_cfunction>(base + set_localized_rva))
+	{
+		log("  news title fit     NOT PATCHED (unexpected game build)");
+		return;
+	}
+	og_set_localized = *slot;
+	game_lua_tolstring = reinterpret_cast<lua_tolstring_fn>(base + lua_tolstring_rva);
+	game_luaL_loadbuffer = reinterpret_cast<luaL_loadbuffer_fn>(base + luaL_loadbuffer_rva);
+	game_luaD_pcall = reinterpret_cast<luaD_pcall_fn>(base + luaD_pcall_rva);
+	game_f_call = base + f_call_rva;
+	const lua_cfunction hook = &hk_set_localized;
+	log("  news title fit     %s", write_protected(slot, &hook, sizeof(hook)) ? "on" : "NOT PATCHED (cannot write)");
+}
+
+static constexpr uintptr_t sync_notifications_slot_rva = 0x1CA3C38;
+static constexpr uintptr_t sync_notifications_rva = 0xDC9880;
+static constexpr uintptr_t swig_convert_ptr_rva = 0x81EB90;
+static constexpr uintptr_t profile_swig_type_rva = 0x1D570C8;
+static constexpr uintptr_t sync_decks_rva = 0xFDFDA0;
+static constexpr size_t sync_inventory_vtable_offset = 416;
+
+using swig_convert_ptr_fn = int (*)(void*, int, void**, void*, int);
+using profile_sync_fn = void (*)(void*, void**);
+static lua_cfunction og_sync_notifications;
+static swig_convert_ptr_fn game_swig_convert_ptr;
+static void** profile_swig_type;
+static profile_sync_fn game_sync_decks;
+static ULONGLONG last_inventory_sync;
+
+static int hk_sync_notifications(void* L)
+{
+	void* profile = nullptr;
+	const ULONGLONG now = GetTickCount64();
+	if (now - last_inventory_sync >= 3000 && game_swig_convert_ptr(L, 1, &profile, *profile_swig_type, 0) >= 0 && profile)
+	{
+		last_inventory_sync = now;
+		void* no_callback = nullptr;
+		auto sync_inventory = *reinterpret_cast<profile_sync_fn*>(*static_cast<char**>(profile) + sync_inventory_vtable_offset);
+		sync_inventory(profile, &no_callback);
+		game_sync_decks(profile, &no_callback);
+	}
+	return og_sync_notifications(L);
+}
+
+static void sync_inventory_with_notifications(HMODULE exe)
+{
+	auto base = reinterpret_cast<uint8_t*>(exe);
+	auto slot = reinterpret_cast<lua_cfunction*>(base + sync_notifications_slot_rva);
+	if (*slot != reinterpret_cast<lua_cfunction>(base + sync_notifications_rva))
+	{
+		log("  inventory refresh  NOT PATCHED (unexpected game build)");
+		return;
+	}
+	og_sync_notifications = *slot;
+	game_swig_convert_ptr = reinterpret_cast<swig_convert_ptr_fn>(base + swig_convert_ptr_rva);
+	profile_swig_type = reinterpret_cast<void**>(base + profile_swig_type_rva);
+	game_sync_decks = reinterpret_cast<profile_sync_fn>(base + sync_decks_rva);
+	const lua_cfunction hook = &hk_sync_notifications;
+	log("  inventory refresh  %s", write_protected(slot, &hook, sizeof(hook)) ? "with notifications" : "NOT PATCHED (cannot write)");
 }
 
 #define HOOK(dll, name) \
@@ -709,18 +911,36 @@ static LONG WINAPI trace_crash(EXCEPTION_POINTERS* ep)
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// above 1 only in private builds, gives the log and console their own name
+static int instance = 1;
+
+static std::string log_name(const char* kind)
+{
+	return game_dir() + "Keyternals" + (instance > 1 ? "." + std::to_string(instance) : "") + kind + ".log";
+}
+
+// private.cpp holds local-only additions
+#ifdef KEYTERNALS_PRIVATE
+#include "private.cpp"
+#endif
+
 static void install()
 {
 	InitializeCriticalSection(&log_lock);
 	load_config();
+#ifdef KEYTERNALS_PRIVATE
+	private_startup();
+#endif
 	if (cfg_console)
 	{
 		AllocConsole();
-		SetConsoleTitleA(BOOTSTRAPPER_TITLE);
+		SetConsoleTitleA(instance > 1 ? (BOOTSTRAPPER_TITLE " #" + std::to_string(instance)).c_str() : BOOTSTRAPPER_TITLE);
 		FILE* f;
 		freopen_s(&f, "CONOUT$", "w", stdout);
 	}
-	log_file = _fsopen((game_dir() + "Keyternals.log").c_str(), "w", _SH_DENYWR);
+	// the last session's log survives one relaunch, so its crash trace is not lost
+	MoveFileExA(log_name("").c_str(), log_name(".prev").c_str(), MOVEFILE_REPLACE_EXISTING);
+	log_file = _fsopen(log_name("").c_str(), "w", _SH_DENYWR);
 
 	log(BOOTSTRAPPER_TITLE);
 	AddVectoredExceptionHandler(1, &trace_crash);
@@ -736,17 +956,25 @@ static void install()
 	HOOK("WINHTTP.dll", WinHttpConnect);
 	HOOK("WINHTTP.dll", WinHttpOpenRequest);
 	HOOK("WS2_32.dll", getaddrinfo);
+	log("  %-20s %s", "connect", patch_iat(exe, "WS2_32.dll", "connect", &hk_connect, &og_connect, 4) ? "hooked" : "NOT FOUND");
+	log("  %-20s %s", "gethostbyname", patch_iat(exe, "WS2_32.dll", "gethostbyname", &hk_gethostbyname, &og_gethostbyname, 52) ? "hooked" : "NOT FOUND");
 	if (!is_game_image(exe))
 	{
 		log("  game patches       skipped (this exe is not The Amazing Eternals 2017.08.30.12.59)");
 		return;
 	}
+#ifdef KEYTERNALS_PRIVATE
+	private_patches(exe);
+#endif
 	redirect_web_server(exe);
 	patch_config_overrides(exe);
 	add_lua_os_library(exe);
 	enable_bots(exe);
 	block_stats_upload(exe);
+	use_plain_irc(exe);
 	refresh_profile_cache(exe);
+	sync_inventory_with_notifications(exe);
+	fit_news_title(exe);
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
